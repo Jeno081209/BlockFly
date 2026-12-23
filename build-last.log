@@ -1,0 +1,6 @@
+==> 编译
+    /data/user/0/ai.antigem/files/home/.dsh/workspaces/incoming/_work/bf-fix/src/Language.cpp
+    /data/user/0/ai.antigem/files/home/.dsh/workspaces/incoming/_work/bf-fix/src/libcxx_demangle_stub.cpp
+    /data/user/0/ai.antigem/files/home/.dsh/workspaces/incoming/_work/bf-fix/src/main.cpp
+==> 链接
+==> 产物 /data/user/0/ai.antigem/files/home/.dsh/workspaces/incoming/_work/bf-fix/dist/libblockfly.so 137624 B sha256 124c8fde06af41feca932aff59cfedb5979dd124fa99c49b6b1473b51b36aecf

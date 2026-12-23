@@ -1,0 +1,6 @@
+T PLGetModRegistration
+T bf_detourGm1
+T bf_detourGm2
+T bf_detourGm3
+T bf_detourInput
+T bf_detourTick

@@ -1,0 +1,21 @@
+{
+  "type": "preload-native",
+  "name": "BlockFly",
+  "author": "Jeno081209",
+  "description": "BlockFly: ghost-block flight (Up/Default/Down) + auto-jump for 1.26.60-1.26.70",
+  "version": "1.7.16",
+  "entry": "libblockfly.so",
+  "minecraft_versions": [
+    "1.26.60.*",
+    "26.60.*",
+    "1.26.62.*",
+    "26.62.*",
+    "1.26.66.*",
+    "26.66.*",
+    "26.70.*",
+    "1.26.70.*"
+  ],
+  "overwrite_files": [],
+  "overwrite_folders": [],
+  "icon": "icon.png"
+}

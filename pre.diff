@@ -1,0 +1,149 @@
+--- _work/bf-verify/BlockFly-src/src/main.cpp	2026-11-29 13:26:08.000000000 +0800
++++ 产出/BlockFly-Repro-回退前备份-20261129-1325/src/main.cpp	2026-11-29 13:23:37.025998204 +0800
+@@ -79,6 +79,8 @@
+ std::atomic<u64>  g_blockToPlace{0};
+ std::atomic<u64>  g_player{0};
+ std::atomic<u64>  g_airBlock{0};
++std::atomic<u64>  g_lastLevel{0};
++long long g_lastDownStep = 0;   // Down 上一次"抽板"的时间（切模式时清零，保证立刻动）
+ std::atomic<bool> g_installed{false};
+ 
+ u64 g_base = 0;
+@@ -122,10 +124,12 @@
+ }
+ 
+ bool readable(u64 p, u64 len) {
+-    p &= 0x00FFFFFFFFFFFFFFull;   // Android 堆指针带 tag，范围表是无 tag 的
+     if (p < 0x1000) return false;
+-    for (int i = 0; i < g_rangeCount; ++i)
++    const u64 m = p & 0x00FFFFFFFFFFFFFFull;   // 兼容"maps 带 tag"和"maps 不带 tag"两种
++    for (int i = 0; i < g_rangeCount; ++i) {
+         if (p >= g_ranges[i].lo && p + len <= g_ranges[i].hi) return true;
++        if (m >= g_ranges[i].lo && m + len <= g_ranges[i].hi) return true;
++    }
+     return false;
+ }
+ 
+@@ -454,6 +458,8 @@
+     return nullptr;
+ }
+ 
++int g_calFails = 0;
++
+ bool calibrateStone(void *level, const BlockPos &feet) {
+     if (g_blockTypeOff < 0) {
+         BlockPos oob{0, 10000, 0};
+@@ -465,6 +471,7 @@
+     }
+     void *legacy = nullptr;
+     for (const char *nm0 : {"minecraft:stone", "stone"}) {
++        if (g_calFails >= 3) break;      // 名字路连试 3 次不通就不再试（遍历/查表都很贵）
+         void *v = lookupByWalking(nm0);
+         if (!v) continue;
+         u64 lg = 0; char nm[48] = {0};
+@@ -505,18 +512,19 @@
+     void *b = legacy ? defaultBlockOf(legacy) : nullptr;
+     const char *how = "stone";
+     if (!b) {                                   // 兜底：冻结脚下方块当固定材料（一次定死）
+-        for (int dy = -1; dy >= -6 && !b; --dy) {
++        for (int dy = -1; dy >= -16 && !b; --dy) {
+             void *g = getBlockAt(level, feet.x, feet.y + dy, feet.z);
+             if (!g || isAir(g)) continue;
+-            char tn[48] = {0};
++            char tn[64] = {0};
+             void *lg2 = *(void**)((char*)g + 0x68);
+             if (lg2 && readable((u64)lg2 + 8, 0x20)) readStr((char*)lg2 + 8, tn, sizeof(tn));
+-            if (std::strstr(tn, "placeholder")) continue;   // 客户端占位块不能当材料
++            if (std::strstr(tn, "placeholder")) continue;   // 占位块不能当材料（名字为空也接受）
+             b = g;
+         }
+         how = "feet";
+     }
+-    if (!b) { logLine('W', "cal: no material (legacy=%p)", legacy); return false; }
++    if (!b) { ++g_calFails; logLine('W', "cal: no material (legacy=%p, fails=%d)", legacy, g_calFails); return false; }
++    g_calFails = 0;
+     g_blockToPlace.store((u64)b);
+     char nm[40] = {0};
+     void *lg = *(void**)((char*)b + g_blockTypeOff);
+@@ -565,6 +573,10 @@
+     const float fx = v->x, fy = v->y - kEyeHeight, fz = v->z;
+     if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz)) return;
+ 
++    if (g_lastLevel.exchange((u64)level) != (u64)level) {
++        { std::lock_guard<std::mutex> lock(g_mu); g_hasLast = false; g_yInit = false; }
++        logLine('I', "world changed (level=%p)", level);
++    }
+     const BlockPos feet{ (int)std::floor(fx), (int)std::floor(fy), (int)std::floor(fz) };
+     void *airBlock = getBlockAt(level, feet.x, feet.y, feet.z);
+     if (n % 100 == 0)
+@@ -627,7 +639,7 @@
+         static long long lastScan = 0;
+         const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch()).count();
+-        if (now - lastScan > 2000) { lastScan = now; calibrateStone(level, feet); }
++        if (lastScan == 0 || now - lastScan > 2000) { lastScan = now; calibrateStone(level, feet); }
+         mat = (void*)g_blockToPlace.load(std::memory_order_relaxed);
+         if (!mat) return;
+     }
+@@ -660,38 +672,25 @@
+         doPlace(level, p, mat);
+         break;
+     }
+-    case 2: {                              // Down：原版结构（savedY 自追 + 放前清上方），速度可调
+-        static long long lastDownMs = 0;
+-        {
+-            std::lock_guard<std::mutex> lock(g_mu);
+-            if (!g_yInit) { g_savedY = std::floor(fy - 1.0f); g_yInit = true; }
+-        }
++    case 2: {                              // Down：脚下永远有块 + 按节奏"抽掉上一格"下一层（不掉落、不停留）
++        BlockPos support{feet.x, feet.y - 1, feet.z};
++        doPlace(level, support, mat);          // ① 先保证有支撑
+         const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch()).count();
+-        {
+-            std::lock_guard<std::mutex> lock(g_mu);
+-            const bool caughtUp = (fy <= g_savedY + 1.05f);   // 玩家已降到这一格附近
+-            if (caughtUp && now - lastDownMs >= g_downMs.load(std::memory_order_relaxed)) {
+-                lastDownMs = now;
+-                const float ny = g_savedY - 1.0f;
+-                if (isAir(getBlockAt(level, feet.x, (int)ny, feet.z))) g_savedY = ny;
++        const int interval = g_downMs.load(std::memory_order_relaxed);
++        if (g_lastDownStep == 0 || now - g_lastDownStep >= interval) {
++            g_lastDownStep = now;
++            BlockPos below{feet.x, feet.y - 2, feet.z};
++            if (isAir(getBlockAt(level, below.x, below.y, below.z))) {
++                setBlockAt(level, below, mat, 3);       // ② 下一层先铺好
++                void *sup = getBlockAt(level, support.x, support.y, support.z);
++                if (sup && !isAir(sup)) {
++                    setBlockAt(level, support, airBlock, 3);   // ③ 抽掉当前那格 → 人下 1 格
++                    std::lock_guard<std::mutex> lock(g_mu);
++                    g_lastPos = below; g_hasLast = true;
++                }
+             }
+         }
+-        int sy;
+-        { std::lock_guard<std::mutex> lock(g_mu); sy = (int)g_savedY; }
+-        const BlockPos p{feet.x, sy, feet.z};
+-        const BlockPos p1{feet.x, sy + 1, feet.z};
+-        bool needRemove;
+-        { std::lock_guard<std::mutex> lock(g_mu);
+-          needRemove = g_hasLast &&
+-              (g_lastPos.x != p.x || (g_lastPos.y != p1.y && g_lastPos.y != p.y) || g_lastPos.z != p.z); }
+-        if (needRemove) doRemove(level, airBlock);
+-        if (isAir(getBlockAt(level, p.x, p.y, p.z))) {
+-            if (!isAir(getBlockAt(level, p1.x, p1.y, p1.z))) setBlockAt(level, p1, airBlock, 3);
+-            setBlockAt(level, p, mat, 3);
+-            std::lock_guard<std::mutex> lock(g_mu);
+-            g_lastPos = p; g_hasLast = true;
+-        }
+         break;
+     }
+     default: break;
+@@ -1128,6 +1127,7 @@
+ 
+ void applyMode(int mode, const char *why) {
+     g_mode.store(mode);
++    g_lastDownStep = 0;
+     { std::lock_guard<std::mutex> lock(g_mu); g_hasLast = false; g_yInit = false; }
+     logLine('I', "mode=%d (%s)", mode, why);
+ }
